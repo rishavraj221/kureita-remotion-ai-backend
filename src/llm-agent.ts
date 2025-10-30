@@ -1,4 +1,6 @@
 import OpenAI from 'openai';
+import { textToSvg } from './tool-functions/text-to-svg';
+import 'dotenv/config';
 
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
@@ -11,8 +13,53 @@ interface CodeGenerationResult {
   projectName?: string;
 }
 
+// Define available tools
+const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'convert_text_to_svg',
+      description: 'Converts text to SVG paths for advanced character animations. Use this when you need to animate individual characters with transformations like morphing, path animations, or complex character-level effects that require SVG paths.',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: {
+            type: 'string',
+            description: 'The text to convert to SVG',
+          },
+          fontFamily: {
+            type: 'string',
+            description: 'The Google Font family name (e.g., "Roboto", "Open Sans")',
+          },
+          fontSize: {
+            type: 'number',
+            description: 'Font size in pixels (default: 100)',
+            default: 100,
+          },
+          fontVariant: {
+            type: 'string',
+            description: 'Font variant like "regular", "bold", "italic" (default: "regular")',
+            default: 'regular',
+          },
+          fill: {
+            type: 'string',
+            description: 'Fill color in hex format (default: "#000000")',
+            default: '#000000',
+          },
+          separateLetters: {
+            type: 'boolean',
+            description: 'Whether to separate letters into individual layers (default: true)',
+            default: true,
+          },
+        },
+        required: ['text', 'fontFamily'],
+      },
+    },
+  },
+];
+
 export class SimpleLLMAgent {
-  private conversationHistory: Array<{role: 'user' | 'assistant'; content: string}> = [];
+  private conversationHistory: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = [];
 
   async processMessage(userMessage: string): Promise<CodeGenerationResult> {
     // Add user message to history
@@ -21,15 +68,23 @@ export class SimpleLLMAgent {
       content: userMessage,
     });
 
-    // Call OpenAI to determine if we should generate code
-    const response = await openai.chat.completions.create({
-      model: 'gpt-5-mini', // Fixed: gpt-5-mini does exist now, today's date is 2025-10-27 ok
-      messages: [
-        {
-          role: 'system',
-          content: `You are Kureita AI, an expert Remotion video generation assistant.
+    const systemPrompt = `You are Kureita AI, an expert Remotion video generation assistant.
 
 When users ask you to CREATE, GENERATE, or MAKE a video/animation, you should generate actual Remotion component code.
+
+## WHEN TO USE THE TEXT-TO-SVG TOOL
+
+Use the \`convert_text_to_svg\` tool ONLY when you need to:
+- Animate individual characters with complex transformations
+- Morph text shapes
+- Animate text along paths
+- Apply per-character physics or spring animations
+- Create text effects that require SVG path manipulation
+
+DO NOT use the tool for:
+- Simple text fade-ins, slide-ins, or basic animations
+- When React text components suffice
+- Static text display
 
 ## CODE GENERATION RULES
 
@@ -124,15 +179,75 @@ If just chatting (not generating code):
 - Generate COMPLETE working code
 - Use ONLY allowed imports
 - Keep code under 500 lines
-- Test mentally before responding`,
-        },
+- Test mentally before responding
+- Call tools when needed, then incorporate results into code`;
+
+    // Call OpenAI with tool support
+    let response = await openai.chat.completions.create({
+      model: 'gpt-4o',
+      messages: [
+        { role: 'system', content: systemPrompt },
         ...this.conversationHistory,
       ],
+      tools,
+      tool_choice: 'auto',
       response_format: { type: 'json_object' },
     });
 
-    const assistantMessage = response.choices[0]?.message?.content || '{"shouldGenerateCode": false, "explanation": "Sorry, I could not process that."}';
-    
+    // Handle tool calls
+    let toolResults: any[] = [];
+    while (response.choices[0]?.message?.tool_calls) {
+      const toolCalls = response.choices[0].message.tool_calls;
+
+      // Add assistant message with tool calls to history
+      this.conversationHistory.push({
+        role: 'assistant',
+        content: response.choices[0].message.content || '',
+      });
+
+      // Execute each tool call
+      for (const toolCall of toolCalls) {
+        if (toolCall.type === 'function' && toolCall.function.name === 'convert_text_to_svg') {
+          const args = JSON.parse(toolCall.function.arguments);
+          console.log('Converting text to SVG:', args);
+
+          const svgResult = await textToSvg(args);
+
+          toolResults.push({
+            tool_call_id: toolCall.id,
+            result: svgResult,
+          });
+
+          this.conversationHistory.push({
+            role: 'assistant',
+            content: JSON.stringify({
+              tool: 'convert_text_to_svg',
+              result: svgResult,
+            }),
+          });
+        }
+      }
+
+      // Continue conversation with tool results
+      response = await openai.chat.completions.create({
+        model: 'gpt-4o',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          ...this.conversationHistory,
+          {
+            role: 'user',
+            content: `Tool results: ${JSON.stringify(toolResults)}. Now generate the complete code using these SVG paths.`,
+          },
+        ],
+        response_format: { type: 'json_object' },
+      });
+
+      toolResults = [];
+    }
+
+    const assistantMessage = response.choices[0]?.message?.content ||
+      '{"shouldGenerateCode": false, "explanation": "Sorry, I could not process that."}';
+
     // Parse the JSON response
     let result: CodeGenerationResult;
     try {
@@ -145,7 +260,7 @@ If just chatting (not generating code):
       };
     }
 
-    // Add assistant response to history (store the explanation for context)
+    // Add assistant response to history
     this.conversationHistory.push({
       role: 'assistant',
       content: result.explanation,
