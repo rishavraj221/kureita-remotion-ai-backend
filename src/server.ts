@@ -36,11 +36,15 @@ wss.on('connection', (ws) => {
         // If there are previous errors from code validation, include them
         const previousErrors = message.previousErrors || undefined;
         
+        // Get available assets from message
+        const availableAssets = message.availableAssets || undefined;
+        
         const result = await agent.processMessage(
           message.message, 
           compositionId, 
           existingCode,
-          previousErrors
+          previousErrors,
+          availableAssets
         );
         console.log('AI Result:', result);
 

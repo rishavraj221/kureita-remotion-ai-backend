@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import { textToSvg } from './tool-functions/text-to-svg';
+import { readFile, writeFile, listFiles } from './tool-functions/file-operations';
 import 'dotenv/config';
 
 const openai = new OpenAI({
@@ -60,20 +61,90 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Reads the contents of a file from the project directory. Use this to read existing composition files or other project files before editing them. File paths are relative to the project root (ai-projects directory). For compositions, files are typically named like "composition-{id}.tsx"',
+      parameters: {
+        type: 'object',
+        properties: {
+          filePath: {
+            type: 'string',
+            description: 'Relative path to the file from the project root (e.g., "composition-firstcomp.tsx", "utils/helper.ts")',
+          },
+        },
+        required: ['filePath'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Writes or updates a file in the project directory. Use this to create new files or update existing ones. File paths are relative to the project root. WARNING: This will overwrite existing files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          filePath: {
+            type: 'string',
+            description: 'Relative path to the file from the project root (e.g., "composition-firstcomp.tsx", "utils/helper.ts")',
+          },
+          content: {
+            type: 'string',
+            description: 'The complete file content to write',
+          },
+        },
+        required: ['filePath', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'Lists files and directories in a given directory. Use this to explore the project structure or find existing files. Path is relative to project root, use "." for root directory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          dirPath: {
+            type: 'string',
+            description: 'Relative path to the directory (default: "." for project root)',
+            default: '.',
+          },
+        },
+        required: [],
+      },
+    },
+  },
 ];
 
+type ConversationMessage = 
+  | { role: 'user' | 'system'; content: string }
+  | { role: 'assistant'; content: string; tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }> }
+  | { role: 'tool'; content: string; tool_call_id: string; name: string };
+
 export class SimpleLLMAgent {
-  private conversationHistory: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = [];
-  private compositionHistoryMap: Map<string, Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> = new Map();
+  private conversationHistory: ConversationMessage[] = [];
+  private compositionHistoryMap: Map<string, ConversationMessage[]> = new Map();
 
   async processMessage(
     userMessage: string, 
     compositionId?: string, 
     existingCode?: string,
-    previousErrors?: Array<{ message: string; line?: number; column?: number }>
+    previousErrors?: Array<{ message: string; line?: number; column?: number }>,
+    availableAssets?: Array<{
+      id: string;
+      filename: string;
+      originalFilename: string;
+      filePath: string;
+      mimeType: string;
+      tags: string[];
+      description?: string;
+    }>
   ): Promise<CodeGenerationResult> {
     // Get conversation history for this composition, or use global
-    let conversationHistory: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
+    let conversationHistory: ConversationMessage[];
     if (compositionId) {
       if (!this.compositionHistoryMap.has(compositionId)) {
         this.compositionHistoryMap.set(compositionId, []);
@@ -108,20 +179,33 @@ ${previousErrors.map((err, i) =>
 - Check that all JSX/TSX syntax is valid` : '';
 
     const editingInstructions = compositionId && existingCode ? `
+## ⚠️ EXISTING COMPOSITION - EDIT MODE ONLY ⚠️
+**YOU ARE EDITING AN EXISTING COMPOSITION - DO NOT CREATE A NEW ONE!**
+
 ## EXISTING CODE (READ CAREFULLY):
 \`\`\`typescript
 ${existingCode}
 \`\`\`
 
-**CRITICAL EDITING RULES:**
-- Make MINIMAL, TARGETED changes based on the user's request
-- Preserve ALL existing code that is not being modified
-- Only change what the user specifically asks to change
-- Keep the same imports, structure, and style unless asked to change them
-- Maintain existing animations and logic unless explicitly asked to modify them
-- When updating, return the COMPLETE file with ONLY the necessary changes applied
-- DO NOT regenerate code from scratch - edit the existing code intelligently
-${errorCorrectionInstructions}` : errorCorrectionInstructions;
+**CRITICAL EDITING RULES - FOLLOW THESE STRICTLY:**
+1. You MUST edit the existing code - NEVER generate new code from scratch
+2. Make MINIMAL, TARGETED changes based ONLY on what the user requested
+3. Preserve ALL existing code that is not being modified
+4. Only change what the user specifically asks to change
+5. Keep the same imports, structure, and style unless asked to change them
+6. Maintain existing animations and logic unless explicitly asked to modify them
+7. When updating, return the COMPLETE file with ONLY the necessary changes applied
+8. DO NOT regenerate code from scratch - edit the existing code intelligently
+9. If the user says "change color" - only change the color, keep everything else
+10. If the user says "add text" - add the text to the existing component, don't recreate it
+11. Preserve the component name and export structure
+${errorCorrectionInstructions}` : compositionId ? `
+## ⚠️ EDITING MODE - NO EXISTING CODE PROVIDED ⚠️
+**YOU ARE EDITING AN EXISTING COMPOSITION - YOU MUST REQUEST TO READ THE FILE FIRST!**
+
+Since no existing code was provided, you MUST use the read_file tool to read the composition file before making any changes.
+Use the read_file tool with the file path for this composition.
+` : errorCorrectionInstructions;
 
     const systemPrompt = `You are Kureita AI, an expert Remotion video generation assistant.
 
@@ -215,6 +299,26 @@ const scale = spring({frame, fps, from: 0, to: 1, config: {damping: 10, stiffnes
 
 ${compositionId ? `NOTE: You can change width, height, fps, or durationInFrames if the user requests it. Include these in your JSON response if they should be changed.` : ''}
 
+${availableAssets && availableAssets.length > 0 ? `
+## AVAILABLE ASSETS
+
+The following assets have been uploaded and are available for use in this composition:
+
+${availableAssets.map(a => `- **${a.originalFilename}** (ID: ${a.id})
+  - Path: \`${a.filePath}\`
+  - Type: ${a.mimeType}
+  - Tags: ${a.tags.join(', ') || 'none'}
+  ${a.description ? `- Description: ${a.description}` : ''}
+  - Use with: \`staticFile("${a.filePath}")\` or import directly
+`).join('\n')}
+
+**To use assets in your code:**
+- Images: Use \`<Img src={staticFile("${availableAssets.find(a => a.mimeType.startsWith('image/'))?.filePath || 'path/to/image.png'}"} />\`
+- Audio: Use \`<Audio src={staticFile("${availableAssets.find(a => a.mimeType.startsWith('audio/'))?.filePath || 'path/to/audio.mp3'}"} />\`
+- Video: Use \`<Video src={staticFile("${availableAssets.find(a => a.mimeType.startsWith('video/'))?.filePath || 'path/to/video.mp4'}"} />\`
+- Make sure to import: \`import {Img, Audio, Video, staticFile} from 'remotion';\`
+` : ''}
+
 ## RESPONSE FORMAT
 
 Your response MUST be a JSON object:
@@ -251,12 +355,30 @@ If just chatting (not generating code):
 - Call tools when needed, then incorporate results into code`;
 
     // Call OpenAI with tool support
+    // Filter conversation history to only include user/assistant messages (no tool messages)
+    // Tool messages are only used within the tool-calling loop, not in conversation history
+    const openaiMessages: any[] = [
+      { role: 'system', content: systemPrompt },
+      ...conversationHistory
+        .filter(msg => msg.role !== 'tool') // Don't include tool messages in initial request
+        .map(msg => {
+          if (msg.role === 'assistant') {
+            return {
+              role: 'assistant' as const,
+              content: msg.content,
+              // Don't include tool_calls in saved history - they're only used during tool execution
+            };
+          }
+          return {
+            role: msg.role,
+            content: msg.content,
+          };
+        }),
+    ];
+
     let response = await openai.chat.completions.create({
       model: 'gpt-5-mini',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        ...conversationHistory,
-      ],
+      messages: openaiMessages as any, // Type assertion needed due to OpenAI's strict types
       tools,
       tool_choice: 'auto',
       response_format: { type: 'json_object' },
@@ -267,46 +389,92 @@ If just chatting (not generating code):
     while (response.choices[0]?.message?.tool_calls) {
       const toolCalls = response.choices[0].message.tool_calls;
 
-      // Add assistant message with tool calls to history
-      conversationHistory.push({
-        role: 'assistant',
-        content: response.choices[0].message.content || '',
-      });
+      // Build temporary message array for this tool-calling round
+      // Include conversation history + assistant message with tool_calls + tool results
+      const assistantMessage = response.choices[0].message;
+      const tempAssistantMessage = {
+        role: 'assistant' as const,
+        content: assistantMessage.content || '',
+        tool_calls: assistantMessage.tool_calls?.map(tc => {
+          if (tc.type === 'function') {
+            return {
+              id: tc.id,
+              type: 'function' as const,
+              function: {
+                name: tc.function.name,
+                arguments: tc.function.arguments,
+              },
+            };
+          }
+          // Handle custom tool calls if needed
+          return {
+            id: tc.id,
+            type: tc.type,
+            function: {
+              name: 'unknown',
+              arguments: '',
+            },
+          };
+        }),
+      };
 
       // Execute each tool call
       for (const toolCall of toolCalls) {
-        if (toolCall.type === 'function' && toolCall.function.name === 'convert_text_to_svg') {
+        if (toolCall.type === 'function') {
           const args = JSON.parse(toolCall.function.arguments);
-          console.log('Converting text to SVG:', args);
+          let toolResult: any;
 
-          const svgResult = await textToSvg(args);
+          if (toolCall.function.name === 'convert_text_to_svg') {
+            console.log('Converting text to SVG:', args);
+            toolResult = await textToSvg(args);
+          } else if (toolCall.function.name === 'read_file') {
+            console.log('Reading file:', args.filePath);
+            toolResult = await readFile(args.filePath);
+          } else if (toolCall.function.name === 'write_file') {
+            console.log('Writing file:', args.filePath);
+            toolResult = await writeFile(args.filePath, args.content);
+          } else if (toolCall.function.name === 'list_files') {
+            console.log('Listing files in:', args.dirPath || '.');
+            toolResult = await listFiles(args.dirPath || '.');
+          } else {
+            toolResult = { error: `Unknown tool: ${toolCall.function.name}` };
+          }
 
           toolResults.push({
             tool_call_id: toolCall.id,
-            result: svgResult,
-          });
-
-          conversationHistory.push({
-            role: 'assistant',
-            content: JSON.stringify({
-              tool: 'convert_text_to_svg',
-              result: svgResult,
-            }),
+            result: toolResult,
+            name: toolCall.function.name,
           });
         }
       }
 
-      // Continue conversation with tool results
+      // Build messages array for next API call:
+      // - system prompt
+      // - conversation history (user/assistant only, no tools)
+      // - current assistant message with tool_calls
+      // - tool results (must immediately follow assistant with tool_calls)
+      const updatedOpenaiMessages: any[] = [
+        { role: 'system', content: systemPrompt },
+        ...conversationHistory
+          .filter(msg => msg.role !== 'tool')
+          .map(msg => ({
+            role: msg.role,
+            content: msg.content,
+          })),
+        tempAssistantMessage,
+        ...toolResults.map(result => ({
+          role: 'tool' as const,
+          content: JSON.stringify(result.result),
+          tool_call_id: result.tool_call_id,
+          name: result.name,
+        })),
+      ];
+
       response = await openai.chat.completions.create({
-        model: 'gpt-4o',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          ...conversationHistory,
-          {
-            role: 'user',
-            content: `Tool results: ${JSON.stringify(toolResults)}. Now generate the complete code using these SVG paths.`,
-          },
-        ],
+        model: 'gpt-4o-mini',
+        messages: updatedOpenaiMessages as any, // Type assertion needed due to OpenAI's strict types
+        tools,
+        tool_choice: 'auto',
         response_format: { type: 'json_object' },
       });
 
@@ -328,7 +496,8 @@ If just chatting (not generating code):
       };
     }
 
-    // Add assistant response to history
+    // Add only the final assistant response to history (not intermediate tool calls/responses)
+    // This ensures clean conversation history and avoids OpenAI validation errors
     conversationHistory.push({
       role: 'assistant',
       content: result.explanation,
