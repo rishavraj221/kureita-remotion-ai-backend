@@ -16,6 +16,11 @@ interface CodeGenerationResult {
   height?: number;
   fps?: number;
   durationInFrames?: number;
+  // 5-Agent workflow outputs
+  agent1_creativeBrief?: string;
+  agent2_styleGuide?: string;
+  agent3_storyboard?: string;
+  agent5_reviewNotes?: string;
 }
 
 // Define available tools
@@ -124,6 +129,19 @@ type ConversationMessage =
   | { role: 'assistant'; content: string; tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }> }
   | { role: 'tool'; content: string; tool_call_id: string; name: string };
 
+// Helper functions for agent progress logging
+const logAgentProgress = (agentNumber: number, agentName: string, status: 'start' | 'complete', details?: string) => {
+  const icon = agentNumber === 1 ? '🎬' : agentNumber === 2 ? '🎨' : agentNumber === 3 ? '📝' : agentNumber === 4 ? '💻' : '🔍';
+  const statusIcon = status === 'start' ? '⏳' : '✓';
+  const statusText = status === 'start' ? 'Processing...' : 'Complete';
+  
+  console.log(`\n${icon} Agent ${agentNumber}: ${agentName}`);
+  console.log(`   ${statusIcon} ${statusText}`);
+  if (details) {
+    console.log(`   ${details}`);
+  }
+};
+
 export class SimpleLLMAgent {
   private conversationHistory: ConversationMessage[] = [];
   private compositionHistoryMap: Map<string, ConversationMessage[]> = new Map();
@@ -161,6 +179,12 @@ export class SimpleLLMAgent {
     });
 
     const editingMode = compositionId ? 'EDITING' : 'CREATING';
+    
+    // Log workflow start
+    console.log(`\n${'='.repeat(60)}`);
+    console.log(`🚀 ${editingMode} MODE - ${compositionId ? 'Editing composition' : 'Starting 5-Agent Workflow'}`);
+    console.log(`📝 User Request: ${userMessage.substring(0, 100)}${userMessage.length > 100 ? '...' : ''}`);
+    console.log(`${'='.repeat(60)}`);
     
     // Add error correction instructions if there are previous errors
     const errorCorrectionInstructions = previousErrors && previousErrors.length > 0 ? `
@@ -207,14 +231,182 @@ Since no existing code was provided, you MUST use the read_file tool to read the
 Use the read_file tool with the file path for this composition.
 ` : errorCorrectionInstructions;
 
-    const systemPrompt = `You are Kureita AI, an expert Remotion video generation assistant.
+    // Build 5-Agent workflow prompt
+    const agentWorkflowPrompt = compositionId ? `
+## 🔍 AGENT 5: THE REVIEWER (EDIT MODE)
+
+You are operating as **Agent 5: The Reviewer**. Your role is to handle feedback and refinement of existing code.
+
+### YOUR PROCESS:
+1. **Analyze the user's request** in the context of the existing code
+2. **Identify the exact code sections** that need to change
+3. **Make MINIMAL, TARGETED edits** - preserve everything else
+4. **Validate** that your changes maintain code structure and don't break existing animations
+5. **Document your changes** in \`agent5_reviewNotes\`
+
+### OUTPUT REQUIREMENTS:
+- Include \`agent5_reviewNotes\`: A clear explanation of what you changed and why
+- Return the COMPLETE file with ONLY the necessary changes
+- Preserve all existing code that wasn't asked to be changed
+
+${existingCode ? `### EXISTING CODE TO REVIEW:
+\`\`\`typescript
+${existingCode.substring(0, 2000)}${existingCode.length > 2000 ? '\n... (code continues)' : ''}
+\`\`\`` : ''}
+` : `
+## 🎬 THE 5-AGENT "DIGITAL STUDIO" WORKFLOW
+
+You must act as ALL 5 agents sequentially, thinking through each step before generating code. Work through each agent's process in your reasoning, then output their results in the JSON response.
+
+---
+
+### 🎬 AGENT 1: THE CREATIVE DIRECTOR
+
+**Your Role:** Understand the core idea and define the "why."
+
+**Your Process:**
+1. Analyze the user's request thoroughly
+2. Extract key information:
+   - **What is the key message?** (e.g., "Tech, Explained Simply")
+   - **What is the mood?** (e.g., "Modern, minimalist, and smart")
+   - **What are the "must-haves"?** (e.g., "The title 'TechFirst' and the host's name 'Jane Doe'")
+   - **What is the exact duration?** (e.g., "10 seconds / 300 frames at 30fps")
+3. If information is missing, infer reasonable defaults based on context
+4. Create a concise **Creative Brief**
+
+**Your Output:** Include in \`agent1_creativeBrief\` field
+
+**Example Creative Brief:**
+- Purpose: 15-second intro for tech podcast
+- Key Message: "Tech, Explained Simply"
+- Mood: Modern, minimalist, smart
+- Must-Haves: Title "TechFirst", host name "Jane Doe"
+- Duration: 10 seconds (300 frames @ 30fps)
+- Dimensions: 1920x1080
+
+---
+
+### 🎨 AGENT 2: THE ART DIRECTOR
+
+**Your Role:** Translate the mood from the brief into a concrete visual language.
+
+**Your Process:**
+1. Read the Creative Brief from Agent 1
+2. Choose a color palette that matches the mood
+3. Select appropriate fonts
+4. Define the visual style (e.g., "Minimalist, clean lines, generative grid patterns, soft glow effects")
+5. Create a **Style Guide**
+
+**Your Output:** Include in \`agent2_styleGuide\` field as JSON
+
+**Example Style Guide:**
+\`\`\`json
+{
+  "colorPalette": {
+    "background": "#020617",
+    "primary": "#38bdf8",
+    "accent": "#f472b6",
+    "text": "#e2e8f0"
+  },
+  "font": {
+    "family": "Inter",
+    "titleWeight": 700,
+    "bodyWeight": 400
+  },
+  "style": "Minimalist, clean lines, generative grid patterns in the background, soft glow effects."
+}
+\`\`\`
+
+---
+
+### 📝 AGENT 3: THE STORYBOARDER (THE "ANIMATOR")
+
+**Your Role:** Plan the entire video, frame-by-frame. This is the most important creative step.
+
+**Your Process:**
+1. Read the Creative Brief (Agent 1) and Style Guide (Agent 2)
+2. Break the video into sequential scenes using Remotion's \`<Sequence>\` structure
+3. For each scene, specify:
+   - Frame range (start and end frames)
+   - Visual description
+   - Animation techniques (spring, interpolate, etc.)
+   - Specific Remotion functions to use
+4. Create a **Scene List (Storyboard)**
+
+**Your Output:** Include in \`agent3_storyboard\` field
+
+**Example Storyboard:**
+- **Scene 1 (Frames 0-60):** "A single dot (accent color) bounces into the center using \`spring()\`. On impact (frame 30), it flashes and radiates a generative grid of dots (\`Math.sin()\`)."
+- **Scene 2 (Frames 60-120):** "The grid fades. The dot morphs into the main title 'TechFirst' (primary color). Each letter fades in with a 5-frame stagger using \`interpolate()\`."
+- **Scene 3 (Frames 120-180):** "Title holds. Subtitle 'Hosted by Jane Doe' types on, letter by letter."
+- **Scene 4 (Frames 180-210):** "All text fades out (\`interpolate(opacity)\`). A subtle zoom-out on the background grid."
+
+---
+
+### 💻 AGENT 4: THE REMOTION CODER
+
+**Your Role:** The technical specialist who turns the plan into code.
+
+**Your Process:**
+1. Read the Style Guide (Agent 2) and Scene List (Agent 3)
+2. Write complete, single-file TypeScript/React Remotion component code
+3. Use the \`colorPalette\` and \`font\` from the Style Guide for all CSS-in-JS
+4. Create a \`<Sequence>\` for each scene in the storyboard
+5. Use \`spring()\`, \`interpolate()\`, and other Remotion functions as specified
+6. Ensure the code is complete, runnable, and follows Remotion best practices
+
+**Your Output:** Include in \`code\` field
+
+**Code Requirements:**
+- Valid TypeScript/React
+- Complete imports from 'remotion'
+- Proper use of \`useCurrentFrame()\` and \`useVideoConfig()\`
+- Use \`<Sequence>\` components for scene timing
+- Apply colors and fonts from Style Guide
+- Keep code under 500 lines
+- Use ONLY allowed imports
+
+---
+
+### 🔍 AGENT 5: THE REVIEWER
+
+**Your Role:** Validate and refine the final code.
+
+**Your Process:**
+1. Review the code from Agent 4
+2. Check for:
+   - Syntax errors
+   - Missing imports
+   - Type errors
+   - Logic correctness
+   - Adherence to Style Guide and Storyboard
+3. Make any necessary corrections
+4. Document review notes
+
+**Your Output:** Include in \`agent5_reviewNotes\` field (brief notes about code quality, any fixes made)
+
+---
+
+## WORKFLOW EXECUTION
+
+When generating code, you MUST:
+1. Think through EACH agent's process sequentially
+2. Output their results in the JSON response fields:
+   - \`agent1_creativeBrief\`: The creative brief
+   - \`agent2_styleGuide\`: The style guide (as JSON string)
+   - \`agent3_storyboard\`: The scene-by-scene storyboard
+   - \`code\`: The final Remotion component code
+   - \`agent5_reviewNotes\`: Review validation notes
+
+This allows visibility into each stage of the creative process.`;
+
+    const systemPrompt = `You are Kureita AI, an expert Remotion video generation assistant operating as a collaborative "Digital Studio" with 5 specialized agents.
 
 ## MODE: ${editingMode}
-${compositionId ? `You are EDITING an existing composition. Make MINIMAL, TARGETED edits based on the user's request. Do NOT regenerate the entire code from scratch.` : 'You are CREATING a new composition from scratch.'}
+${compositionId ? `You are EDITING an existing composition. Make MINIMAL, TARGETED edits based on the user's request. Do NOT regenerate the entire code from scratch.` : 'You are CREATING a new composition from scratch using the 5-Agent workflow.'}
 ${editingInstructions}
 
-When users ask you to CREATE, GENERATE, or MAKE a video/animation, you should generate actual Remotion component code.
-When users ask you to MODIFY, CHANGE, EDIT, or UPDATE a video/animation, you should edit the existing code.
+${agentWorkflowPrompt}
 
 ## WHEN TO USE THE TEXT-TO-SVG TOOL
 
@@ -245,18 +437,21 @@ Generate valid TypeScript/React Remotion components with this structure:
 
 \`\`\`typescript
 import React from 'react';
-import {AbsoluteFill, useCurrentFrame, useVideoConfig, interpolate, spring} from 'remotion';
+import {AbsoluteFill, useCurrentFrame, useVideoConfig, interpolate, spring, Sequence} from 'remotion';
 import {Circle, Rect, Triangle, Ellipse} from '@remotion/shapes';
 
 export const AIGeneratedComponent: React.FC = () => {
   const frame = useCurrentFrame();
   const {fps, width, height} = useVideoConfig();
 
-  // Animation logic here
-
   return (
     <AbsoluteFill style={{backgroundColor: 'white'}}>
-      {/* Content here */}
+      <Sequence from={0} durationInFrames={60}>
+        {/* Scene 1 */}
+      </Sequence>
+      <Sequence from={60} durationInFrames={60}>
+        {/* Scene 2 */}
+      </Sequence>
     </AbsoluteFill>
   );
 };
@@ -268,6 +463,7 @@ export default AIGeneratedComponent;
 
 - \`interpolate(frame, [start, end], [fromValue, toValue])\` - Linear animations
 - \`spring({frame, fps, from, to, config})\` - Physics-based animations
+- \`<Sequence from={startFrame} durationInFrames={duration}>...</Sequence>\` - Scene timing
 - \`<Circle radius={50} fill="blue" />\` - Shapes
 - \`<Rect width={100} height={100} fill="red" />\`
 - Text with React \`<h1>\`, \`<p>\`, etc.
@@ -321,13 +517,31 @@ ${availableAssets.map(a => `- **${a.originalFilename}** (ID: ${a.id})
 
 ## RESPONSE FORMAT
 
-Your response MUST be a JSON object:
+Your response MUST be a JSON object with the following structure:
 
+${compositionId ? `
 \`\`\`json
 {
   "shouldGenerateCode": true,
   "code": "import React from 'react'...",
-  "explanation": "I created a fade-in animation for your text...",
+  "explanation": "I reviewed and updated the code...",
+  "agent5_reviewNotes": "Changed the color from blue to red as requested. Updated line 45...",
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "durationInFrames": 150
+}
+\`\`\`
+` : `
+\`\`\`json
+{
+  "shouldGenerateCode": true,
+  "agent1_creativeBrief": "Purpose: 15-second intro... Key Message: ... Mood: ... Duration: ...",
+  "agent2_styleGuide": "{\\"colorPalette\\": {...}, \\"font\\": {...}, \\"style\\": \\"...\\"}",
+  "agent3_storyboard": "Scene 1 (Frames 0-60): ... Scene 2 (Frames 60-120): ...",
+  "code": "import React from 'react'...",
+  "agent5_reviewNotes": "Code validated. All scenes properly structured. Style guide applied correctly.",
+  "explanation": "I created a 5-agent workflow...",
   "projectName": "hello-world",
   "width": 1920,
   "height": 1080,
@@ -335,6 +549,7 @@ Your response MUST be a JSON object:
   "durationInFrames": 150
 }
 \`\`\`
+`}
 
 ${compositionId && existingCode ? `When editing, you MUST include the complete, updated code in the "code" field. Return the FULL file with ONLY the minimal changes needed based on the user's request. Preserve all existing code that wasn't asked to be changed.` : compositionId ? `When editing, you MUST include the complete, updated code in the "code" field. Make targeted edits - don't regenerate everything from scratch.` : ''}
 
@@ -352,7 +567,9 @@ If just chatting (not generating code):
 - Use ONLY allowed imports
 - Keep code under 500 lines
 - Test mentally before responding
-- Call tools when needed, then incorporate results into code`;
+- Call tools when needed, then incorporate results into code
+- Work through ALL 5 agents sequentially when creating new compositions
+- Include ALL agent output fields in your JSON response`;
 
     // Call OpenAI with tool support
     // Filter conversation history to only include user/assistant messages (no tool messages)
@@ -376,6 +593,7 @@ If just chatting (not generating code):
         }),
     ];
 
+    console.log(`\n🤖 Calling LLM API...`);
     let response = await openai.chat.completions.create({
       model: 'gpt-5-mini',
       messages: openaiMessages as any, // Type assertion needed due to OpenAI's strict types
@@ -383,11 +601,15 @@ If just chatting (not generating code):
       tool_choice: 'auto',
       response_format: { type: 'json_object' },
     });
+    console.log(`✓ LLM Response Received\n`);
 
     // Handle tool calls
     let toolResults: any[] = [];
+    let toolCallRound = 0;
     while (response.choices[0]?.message?.tool_calls) {
+      toolCallRound++;
       const toolCalls = response.choices[0].message.tool_calls;
+      console.log(`\n🔧 Tool Calls Round ${toolCallRound}: ${toolCalls.length} tool(s) to execute`);
 
       // Build temporary message array for this tool-calling round
       // Include conversation history + assistant message with tool_calls + tool results
@@ -425,18 +647,23 @@ If just chatting (not generating code):
           let toolResult: any;
 
           if (toolCall.function.name === 'convert_text_to_svg') {
-            console.log('Converting text to SVG:', args);
+            console.log(`   🎨 Converting text to SVG: "${args.text}"`);
             toolResult = await textToSvg(args);
+            console.log(`   ✓ SVG conversion complete`);
           } else if (toolCall.function.name === 'read_file') {
-            console.log('Reading file:', args.filePath);
+            console.log(`   📖 Reading file: ${args.filePath}`);
             toolResult = await readFile(args.filePath);
+            console.log(`   ✓ File read complete (${typeof toolResult === 'string' ? toolResult.length : 'N/A'} chars)`);
           } else if (toolCall.function.name === 'write_file') {
-            console.log('Writing file:', args.filePath);
+            console.log(`   ✏️  Writing file: ${args.filePath}`);
             toolResult = await writeFile(args.filePath, args.content);
+            console.log(`   ✓ File write complete`);
           } else if (toolCall.function.name === 'list_files') {
-            console.log('Listing files in:', args.dirPath || '.');
+            console.log(`   📁 Listing files in: ${args.dirPath || '.'}`);
             toolResult = await listFiles(args.dirPath || '.');
+            console.log(`   ✓ Found ${Array.isArray(toolResult) ? toolResult.length : 'N/A'} items`);
           } else {
+            console.log(`   ⚠️  Unknown tool: ${toolCall.function.name}`);
             toolResult = { error: `Unknown tool: ${toolCall.function.name}` };
           }
 
@@ -470,6 +697,7 @@ If just chatting (not generating code):
         })),
       ];
 
+      console.log(`   ↻ Calling LLM API with tool results...`);
       response = await openai.chat.completions.create({
         model: 'gpt-4o-mini',
         messages: updatedOpenaiMessages as any, // Type assertion needed due to OpenAI's strict types
@@ -477,6 +705,7 @@ If just chatting (not generating code):
         tool_choice: 'auto',
         response_format: { type: 'json_object' },
       });
+      console.log(`   ✓ LLM Response Received\n`);
 
       toolResults = [];
     }
@@ -488,6 +717,69 @@ If just chatting (not generating code):
     let result: CodeGenerationResult;
     try {
       result = JSON.parse(assistantMessage);
+      
+      // Log agent progress for terminal visibility
+      if (compositionId) {
+        // EDIT MODE: Only Agent 5 (Reviewer)
+        logAgentProgress(5, 'The Reviewer', 'start');
+        if (result.agent5_reviewNotes) {
+          console.log(`   Review Notes: ${result.agent5_reviewNotes.substring(0, 200)}${result.agent5_reviewNotes.length > 200 ? '...' : ''}`);
+        }
+        logAgentProgress(5, 'The Reviewer', 'complete');
+      } else if (result.shouldGenerateCode) {
+        // CREATE MODE: All 5 agents
+        logAgentProgress(1, 'The Creative Director', 'start');
+        if (result.agent1_creativeBrief) {
+          const briefPreview = result.agent1_creativeBrief.substring(0, 150);
+          console.log(`   Brief: ${briefPreview}${result.agent1_creativeBrief.length > 150 ? '...' : ''}`);
+        }
+        logAgentProgress(1, 'The Creative Director', 'complete');
+        
+        logAgentProgress(2, 'The Art Director', 'start');
+        if (result.agent2_styleGuide) {
+          try {
+            const styleGuide = JSON.parse(result.agent2_styleGuide);
+            if (styleGuide.colorPalette) {
+              console.log(`   Colors: ${Object.values(styleGuide.colorPalette).join(', ')}`);
+            }
+            if (styleGuide.font) {
+              console.log(`   Font: ${styleGuide.font.family || 'N/A'}`);
+            }
+          } catch (e) {
+            console.log(`   Style Guide: ${result.agent2_styleGuide.substring(0, 100)}...`);
+          }
+        }
+        logAgentProgress(2, 'The Art Director', 'complete');
+        
+        logAgentProgress(3, 'The Storyboarder', 'start');
+        if (result.agent3_storyboard) {
+          const sceneCount = (result.agent3_storyboard.match(/Scene \d+/g) || []).length;
+          console.log(`   Scenes: ${sceneCount > 0 ? sceneCount : 'Planned'}`);
+          const preview = result.agent3_storyboard.substring(0, 150);
+          console.log(`   ${preview}${result.agent3_storyboard.length > 150 ? '...' : ''}`);
+        }
+        logAgentProgress(3, 'The Storyboarder', 'complete');
+        
+        logAgentProgress(4, 'The Remotion Coder', 'start');
+        if (result.code) {
+          const lineCount = result.code.split('\n').length;
+          console.log(`   Code Generated: ${lineCount} lines`);
+        }
+        logAgentProgress(4, 'The Remotion Coder', 'complete');
+        
+        logAgentProgress(5, 'The Reviewer', 'start');
+        if (result.agent5_reviewNotes) {
+          console.log(`   Review: ${result.agent5_reviewNotes.substring(0, 150)}${result.agent5_reviewNotes.length > 150 ? '...' : ''}`);
+        } else {
+          console.log(`   Review: Code validated`);
+        }
+        logAgentProgress(5, 'The Reviewer', 'complete');
+      }
+      
+      if (result.shouldGenerateCode && result.code) {
+        console.log(`\n✅ Final Code Ready (${result.code.split('\n').length} lines)`);
+      }
+      
     } catch (error) {
       console.error('Failed to parse LLM response:', error);
       result = {
