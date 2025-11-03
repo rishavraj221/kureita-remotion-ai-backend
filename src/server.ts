@@ -3,7 +3,8 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import WebSocket, { WebSocketServer } from 'ws';
-import {SimpleLLMAgent} from './llm-agent';
+import { WorkflowOrchestrator, type WorkflowResult } from './workflow-orchestrator';
+import type { ProjectConfig, VideoState, WorkflowProgressMessage } from './types';
 
 const PORT = 8000;
 
@@ -11,7 +12,9 @@ console.log('Kureita AI Backend starting...');
 console.log(`Listening for Studio connections on port ${PORT}`);
 
 const wss = new WebSocketServer({ port: PORT });
-const agent = new SimpleLLMAgent();
+
+// Store video states by composition ID for editing
+const videoStateStore = new Map<string, VideoState>();
 
 wss.on('connection', (ws) => {
   console.log('Studio connected to AI backend');
@@ -19,67 +22,111 @@ wss.on('connection', (ws) => {
   ws.on('message', async (data) => {
     try {
       const message = JSON.parse(data.toString());
-      console.log('Received from Studio:', message);
+      console.log('Received from Studio:', message.type);
+
+      // Handle composition management (Studio-managed, but backend tracks state)
+      if (message.type === 'select-composition') {
+        const compositionId = message.compositionId as string;
+        // Just acknowledge - Studio has all composition info
+        console.log(`Composition selected: ${compositionId}`);
+        return;
+      }
+
+      if (message.type === 'get-compositions') {
+        // Studio manages compositions, return empty list
+        ws.send(JSON.stringify({
+          type: 'compositions-list',
+          compositions: [],
+        }));
+        return;
+      }
 
       if (message.type === 'chat') {
-        console.log('Processing with LLM...');
-        const compositionId = message.compositionId;
+        const compositionId = message.compositionId as string | undefined;
+        const userInput = message.message as string;
+        const projectConfig = message.projectConfig as ProjectConfig | undefined;
         
-        // If editing, we need to get existing code from the studio-server
-        // For now, we'll pass a flag and the studio-server will send the code
-        // But we can also read it here if we have access to the file system
-        let existingCode: string | undefined;
-        if (compositionId && message.existingCode) {
-          existingCode = message.existingCode;
+        // Studio manages compositions - require compositionId from Studio
+        if (!compositionId) {
+          ws.send(JSON.stringify({
+            type: 'error',
+            content: 'No composition selected. Please select a composition in Studio first.',
+          }));
+          return;
         }
         
-        // If there are previous errors from code validation, include them
-        const previousErrors = message.previousErrors || undefined;
-        
-        // Get available assets from message
-        const availableAssets = message.availableAssets || undefined;
-        
-        const result = await agent.processMessage(
-          message.message, 
-          compositionId, 
-          existingCode,
-          previousErrors,
-          availableAssets
-        );
-        console.log('AI Result:', result);
+        // Get existing state for the selected composition
+        const existingState: VideoState | undefined = videoStateStore.has(compositionId)
+          ? videoStateStore.get(compositionId)
+          : message.existingCode
+          ? {
+              code: message.existingCode,
+              metadata: {
+                width: message.width,
+                height: message.height,
+                fps: message.fps,
+                durationInFrames: message.durationInFrames,
+              },
+            }
+          : undefined;
 
-        if (result.shouldGenerateCode && result.code) {
-          if (compositionId) {
-            // Edit existing composition
-            console.log('Editing composition:', compositionId);
-            ws.send(JSON.stringify({
-              type: 'code-edit',
-              code: result.code,
-              prompt: message.message,
-              compositionId,
-              explanation: result.explanation,
-              width: result.width,
-              height: result.height,
-              fps: result.fps,
-              durationInFrames: result.durationInFrames,
-              retryAttempt: message.retryAttempt || 0,
-            }));
-          } else {
-            // Create new composition (legacy behavior)
-            console.log('Generating code for:', result.projectName || 'untitled');
-            ws.send(JSON.stringify({
-              type: 'code-generation',
-              code: result.code,
-              prompt: message.message,
-              projectName: result.projectName || 'video',
-              explanation: result.explanation,
-            }));
+        console.log(`Starting workflow for composition: ${compositionId} - Mode: ${existingState ? 'EDIT' : 'CREATE'}`, {
+          hasExistingState: !!existingState,
+          hasExistingCode: !!message.existingCode,
+        });
+
+        // Create orchestrator with progress callback
+        const orchestrator = new WorkflowOrchestrator((progressMessage: WorkflowProgressMessage) => {
+          // Send progress updates to UI via WebSocket
+          // progressMessage already has type: 'workflow-progress'
+          ws.send(JSON.stringify(progressMessage));
+        });
+        
+        // Execute workflow
+        const result: WorkflowResult = await orchestrator.run(
+          userInput,
+          existingState,
+          projectConfig
+        );
+
+        if (result.clarification) {
+          // Send clarification request
+          ws.send(JSON.stringify({
+            ...result.clarification,
+            compositionId,
+          }));
+        } else if (result.success && result.code) {
+          // Store video state for this composition
+          if (result.videoState) {
+            videoStateStore.set(compositionId, result.videoState);
           }
+
+          // Always send code-edit since Studio manages compositions
+          console.log(`📤 Sending code-edit to Studio for composition: ${compositionId}`);
+          ws.send(JSON.stringify({
+            type: 'code-edit',
+            code: result.code,
+            prompt: userInput,
+            compositionId: compositionId,
+            explanation: 'Code generated successfully',
+            width: result.metadata?.width,
+            height: result.metadata?.height,
+            fps: result.metadata?.fps,
+            durationInFrames: result.metadata?.durationInFrames,
+            retryAttempt: message.retryAttempt || 0,
+          }));
+        } else if (result.error) {
+          // Send error
+          ws.send(JSON.stringify({
+            type: 'error',
+            content: result.error || 'Failed to process your message. Please try again.',
+            compositionId,
+          }));
         } else {
-          // Just a regular chat response
+          // Fallback response
           ws.send(JSON.stringify({
             type: 'response',
-            content: result.explanation,
+            content: 'I processed your request but could not generate code. Please try rephrasing.',
             compositionId,
           }));
         }
@@ -88,7 +135,7 @@ wss.on('connection', (ws) => {
       console.error('Error processing message:', error);
       ws.send(JSON.stringify({
         type: 'error',
-        content: 'Failed to process your message. Please try again.',
+        content: error instanceof Error ? error.message : 'Failed to process your message. Please try again.',
       }));
     }
   });
